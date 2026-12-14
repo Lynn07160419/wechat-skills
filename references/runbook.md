@@ -222,6 +222,23 @@ WECHAT_AX_DRY_RUN=1 /task/tmp/wechat_ax_action main-search-and-greet '预期备�
 
 发送后只有聊天框清空或能找到该消息气泡，才记为 `greeting_sent`。
 
+### 8.1 发送图片
+
+用户在当前任务中明确授权发送某张图片时使用。图片必须是本地绝对路径，支持 PNG、JPG/JPEG、HEIC、BMP、TIFF、WebP，单张不超过 20 MB；GIF 等其他文件会被拒绝，不会被当作图片发出。
+
+```bash
+WECHAT_AX_DRY_RUN=1 /task/tmp/wechat_ax_action main-search-and-send-image '预期备注' '/abs/path/image.png'
+/task/tmp/wechat_ax_action main-search-and-send-image '预期备注' '/abs/path/image.png'
+```
+
+已手动打开正确聊天时可用 `send-image-current-chat '预期备注' '/abs/path/image.png'`。
+
+与发文字共用同一套前置校验：会话标题完全等于预期备注、聊天框为空、聚焦回读、限频检查。图片粘贴后，聊天框的值必须正好是一个附件占位符（U+FFFC）才会点发送；混入任何文字或没出现附件都会撤掉本次粘贴并停止。演练模式只粘贴、回读、撤掉，不点发送。
+
+发送后要同时满足「聊天框清空」和「最新气泡为图片」才返回 `RESULT=IMAGE_SENT`，否则退出码 `122`，记为 `unconfirmed`，不要自动重发。图片内容无法逐字比对，所以没有同文去重：是否已发过由状态文件判断，状态值用 `image_sent`。
+
+图片退出码：`130` 文件不存在或不是绝对路径，`131` 类型不支持，`132` 为空或超过 20 MB，`133` 无法解码，`134` 无法写入剪贴板，`135` 粘贴后未出现恰好一个附件。
+
 ## 9. 限频、误聚焦和用户中断
 
 以下任一情况立即停止，不进入下一位：

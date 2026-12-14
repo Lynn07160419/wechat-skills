@@ -223,6 +223,23 @@ class SnapshotTests(unittest.TestCase):
                                    self.row('0.0.1.1', 'AXStaticText', '未知分区', y=40),
                                    self.row('0.0.1.2', 'AXButton', '甲', 'search_item_甲', y=60)], 123)
 
+    def test_wechat_42_separate_search_popup_window(self):
+        # WeChat 4.2 shows main-search results in their own untitled window.
+        main = [self.row('0.1', 'AXWindow', '微信'),
+                self.row('0.1.0', 'AXTextArea', identifier='chat_input_field')]
+        popup = [self.row('0.0', 'AXWindow'),
+                 self.row('0.0.0', 'AXList', identifier='search_list'),
+                 self.row('0.0.0.0', 'AXStaticText', '最常使用', y=20),
+                 self.row('0.0.0.1', 'AXStaticText', '甲', 'search_item_甲', y=40),
+                 self.row('0.0.0.2', 'AXStaticText', '群聊', y=60),
+                 self.row('0.0.0.3', 'AXStaticText', '甲家', 'search_item_甲家', y=80)]
+        result = self.inspect(popup + main)
+        self.assertEqual(result['main_window_path'], '0.1')
+        self.assertEqual([m['title'] for m in result['matches']], ['甲'])
+        second = [self.row('0.2', 'AXWindow'), self.row('0.2.0', 'AXList', identifier='search_list'),
+                  self.row('0.2.0.0', 'AXStaticText', '联系人', y=20)]
+        self.assertEqual(self.inspect(popup + main + second, 123)['reason'], 'results_unavailable')
+
     def test_equal_display_names_stay_separate_nested_wrappers_do_not(self):
         rows = self.base() + [self.row('0.0.1.0', 'AXStaticText', '联系人', y=20),
                              self.row('0.0.1.1', 'AXButton', '同名', 'search_item_同名', y=40),

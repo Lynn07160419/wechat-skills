@@ -185,6 +185,19 @@ func ensureFrontmost(timeout: TimeInterval = 2.0) -> Bool {
         if isFrontmost() { return true }
         Thread.sleep(forTimeInterval: 0.1)
     } while Date() < deadline
+    // 新版 macOS 会拒绝后台进程直接抢前台；改由 LaunchServices 打开已运行的微信，只激活不重启。
+    if let url = app.bundleURL {
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        open.arguments = [url.path]
+        try? open.run()
+        open.waitUntilExit()
+        let retry = Date().addingTimeInterval(timeout)
+        repeat {
+            if isFrontmost() { return true }
+            Thread.sleep(forTimeInterval: 0.1)
+        } while Date() < retry
+    }
     return isFrontmost()
 }
 
@@ -337,18 +350,10 @@ enum GreetResult {
     case failed(Int32, String)
 }
 
-func sendGreeting(in window: AXUIElement, expected: String, greeting: String) -> GreetResult {
-    guard let currentName = find(window, identifier: "current_chat_name_label"),
-          stringAttr(currentName, kAXValueAttribute as String) == expected,
-          let input = find(window, role: kAXTextAreaRole as String, identifier: "chat_input_field"),
-          let sendButton = find(window, role: kAXButtonRole as String, title: "发送") else {
-        return .failed(117, "Exact chat not ready")
-    }
-    if greetingPresent(in: window, greeting) { return .alreadyPresent }
-    guard stringAttr(input, kAXValueAttribute as String).isEmpty else { return .draftNotEmpty }
-
+/// 发文字与发图片共用：前台 → 聚焦聊天框 → 校验焦点与会话标题。返回 nil 表示可以输入。
+func focusChatInput(_ window: AXUIElement, input: AXUIElement, currentName: AXUIElement, expected: String) -> GreetResult? {
     guard ensureFrontmost() else {
-        return .failed(125, "WeChat is not frontmost; no greeting entered")
+        return .failed(125, "WeChat is not frontmost; nothing entered")
     }
     AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     AXUIElementSetAttributeValue(input, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -362,10 +367,26 @@ func sendGreeting(in window: AXUIElement, expected: String, greeting: String) ->
     guard let focused = focusedElement(),
           stringAttr(focused, kAXIdentifierAttribute as String) == "chat_input_field" else {
         let detail = focusedElement().map { elementSummary($0) } ?? "none"
-        return .failed(119, "Chat-input focus verification failed; focused=\(detail); no greeting entered")
+        return .failed(119, "Chat-input focus verification failed; focused=\(detail); nothing entered")
     }
     guard stringAttr(currentName, kAXValueAttribute as String) == expected else {
-        return .failed(119, "Chat title changed while focusing; no greeting entered")
+        return .failed(119, "Chat title changed while focusing; nothing entered")
+    }
+    return nil
+}
+
+func sendGreeting(in window: AXUIElement, expected: String, greeting: String) -> GreetResult {
+    guard let currentName = find(window, identifier: "current_chat_name_label"),
+          stringAttr(currentName, kAXValueAttribute as String) == expected,
+          let input = find(window, role: kAXTextAreaRole as String, identifier: "chat_input_field"),
+          let sendButton = find(window, role: kAXButtonRole as String, title: "发送") else {
+        return .failed(117, "Exact chat not ready")
+    }
+    if greetingPresent(in: window, greeting) { return .alreadyPresent }
+    guard stringAttr(input, kAXValueAttribute as String).isEmpty else { return .draftNotEmpty }
+
+    if let failure = focusChatInput(window, input: input, currentName: currentName, expected: expected) {
+        return failure
     }
 
     NSPasteboard.general.clearContents()
@@ -399,6 +420,117 @@ func sendGreeting(in window: AXUIElement, expected: String, greeting: String) ->
     guard inputCleared || greetingPresent(in: window, greeting) else {
         return .failed(122, "Greeting send outcome unconfirmed")
     }
+    return .sent
+}
+
+// MARK: - 发图片（唯一实现）
+// 与发文字同一套前置校验：收件人完全匹配 → 草稿为空 → 聚焦回读 → 限频检查 → 发送 → 复核。
+// 图片粘进聊天框后，输入框的值是单个对象占位符 U+FFFC；只有正好是它才算「框里恰好一张图」。
+
+let imageAttachmentPlaceholder = "\u{FFFC}"
+let supportedImageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "bmp", "tif", "tiff", "webp"]
+let maxImageBytes = 20 * 1024 * 1024
+
+/// 校验本地图片：存在、普通文件、扩展名受支持、不超过上限、能被解码。
+func loadImage(_ path: String) -> Result<NSImage, ImageCheckError> {
+    let url = URL(fileURLWithPath: path)
+    var isDirectory: ObjCBool = false
+    guard url.path.hasPrefix("/"), FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+          !isDirectory.boolValue else {
+        return .failure(.init(code: 130, message: "Image file not found (absolute path required)"))
+    }
+    guard supportedImageExtensions.contains(url.pathExtension.lowercased()) else {
+        return .failure(.init(code: 131, message: "Unsupported image type; GIF and other files are not sent as images"))
+    }
+    let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+    guard bytes > 0, bytes <= maxImageBytes else {
+        return .failure(.init(code: 132, message: "Image is empty or larger than 20 MB"))
+    }
+    guard let image = NSImage(contentsOf: url), image.isValid, image.size.width > 0, image.size.height > 0 else {
+        return .failure(.init(code: 133, message: "Image could not be decoded"))
+    }
+    return .success(image)
+}
+
+struct ImageCheckError: Error {
+    let code: Int32
+    let message: String
+}
+
+/// 当前会话里屏幕上最靠下的消息气泡标题；图片消息形如「图片 2026年12月14日 10:50」。
+func lastBubbleTitle(in window: AXUIElement) -> String? {
+    allDescendants(window).filter {
+        stringAttr($0, kAXIdentifierAttribute as String) == "chat_bubble_item_view"
+    }.compactMap { bubble -> (CGFloat, String)? in
+        guard let origin = pointAttr(bubble, kAXPositionAttribute as String),
+              let size = sizeAttr(bubble, kAXSizeAttribute as String), size.height > 0 else { return nil }
+        return (origin.y + size.height, stringAttr(bubble, kAXTitleAttribute as String))
+    }.max(by: { $0.0 < $1.0 })?.1
+}
+
+func sendImage(in window: AXUIElement, expected: String, imagePath: String) -> GreetResult {
+    let image: NSImage
+    switch loadImage(imagePath) {
+    case .success(let loaded): image = loaded
+    case .failure(let error): return .failed(error.code, error.message)
+    }
+    guard let currentName = find(window, identifier: "current_chat_name_label"),
+          stringAttr(currentName, kAXValueAttribute as String) == expected,
+          let input = find(window, role: kAXTextAreaRole as String, identifier: "chat_input_field"),
+          let sendButton = find(window, role: kAXButtonRole as String, title: "发送") else {
+        return .failed(117, "Exact chat not ready")
+    }
+    guard stringAttr(input, kAXValueAttribute as String).isEmpty else { return .draftNotEmpty }
+    if let failure = focusChatInput(window, input: input, currentName: currentName, expected: expected) {
+        return failure
+    }
+
+    NSPasteboard.general.clearContents()
+    guard NSPasteboard.general.writeObjects([image]) else {
+        return .failed(134, "Could not place image on the pasteboard; nothing entered")
+    }
+    key(0x09, flags: .maskCommand)
+    let deadline = Date().addingTimeInterval(2.5)
+    var staged = false
+    repeat {
+        staged = stringAttr(input, kAXValueAttribute as String) == imageAttachmentPlaceholder
+        if staged { break }
+        Thread.sleep(forTimeInterval: 0.15)
+    } while Date() < deadline
+    guard stringAttr(currentName, kAXValueAttribute as String) == expected else {
+        // 会话已切走：焦点可能在别人的聊天框，不再按任何键，避免误删他人草稿。
+        return .failed(119, "Chat title changed after pasting; not sending, no cleanup keystrokes sent")
+    }
+    guard staged else {
+        // 只清掉本次粘贴的内容：此前已确认这个会话的草稿为空，所以框内一切都来自这次粘贴。
+        key(0x00, flags: .maskCommand)
+        key(0x33)
+        return .failed(135, "Image did not appear as exactly one attachment in the chat input; not sending")
+    }
+    if let warning = frequencyWarning() { return .rateLimited(warning, afterSend: false) }
+
+    // WECHAT_AX_DRY_RUN=1：只验证「粘贴→回读」，随后撤掉图片，不点发送。
+    if ProcessInfo.processInfo.environment["WECHAT_AX_DRY_RUN"] == "1" {
+        key(0x00, flags: .maskCommand)
+        key(0x33)
+        Thread.sleep(forTimeInterval: 0.4)
+        guard stringAttr(input, kAXValueAttribute as String).isEmpty else {
+            return .failed(124, "Dry-run cleanup failed; image left in chat input")
+        }
+        return .dryRun
+    }
+
+    guard click(sendButton) else { return .failed(121, "Send button click failed") }
+    // 图片上传比文字慢，留出时间让气泡出现。
+    let sentDeadline = Date().addingTimeInterval(6.0)
+    var confirmed = false
+    repeat {
+        Thread.sleep(forTimeInterval: 0.4)
+        if let warning = frequencyWarning() { return .rateLimited(warning, afterSend: true) }
+        confirmed = stringAttr(input, kAXValueAttribute as String).isEmpty &&
+            (lastBubbleTitle(in: window)?.hasPrefix("图片") ?? false)
+    } while !confirmed && Date() < sentDeadline
+    guard confirmed else { return .failed(122, "Image send outcome unconfirmed; do not resend automatically") }
     return .sent
 }
 
@@ -487,6 +619,54 @@ func updateRemark(_ newRemark: String, openEditor: Bool) -> Int32 {
     return 0
 }
 
+/// 主搜索精确定位会话：结果须唯一且标题完全一致，会话打开后返回主窗口。失败时直接退出，不做任何输入。
+func openChatByMainSearch(_ expectedRemark: String) -> AXUIElement {
+    if let warning = frequencyWarning() {
+        print("RESULT=RATE_LIMIT WARNING=\(warning)")
+        exit(70)
+    }
+    guard let window = mainWindow(), searchTextArea(in: window) != nil else {
+        fputs("WeChat main search is not ready\n", stderr)
+        exit(71)
+    }
+    guard let field = enterSearch(expectedRemark),
+          stringAttr(field, kAXValueAttribute as String) == expectedRemark else {
+        fputs("Main-search readback mismatch\n", stderr)
+        exit(72)
+    }
+    if let warning = frequencyWarning() {
+        print("RESULT=RATE_LIMIT WARNING=\(warning)")
+        exit(70)
+    }
+    let exactResults = allDescendants(axApp).filter {
+        stringAttr($0, kAXRoleAttribute as String) == (kAXStaticTextRole as String) &&
+        stringAttr($0, kAXTitleAttribute as String) == expectedRemark &&
+        stringAttr($0, kAXIdentifierAttribute as String).hasPrefix("search_item_")
+    }
+    guard exactResults.count == 1 else {
+        print("RESULT=NOT_IN_MAIN_SEARCH MATCHES=\(exactResults.count)")
+        exit(0)
+    }
+    guard click(exactResults[0]) else {
+        fputs("Exact main-search result could not be clicked\n", stderr)
+        exit(73)
+    }
+    let chatDeadline = Date().addingTimeInterval(6.0)
+    var chatOpened = false
+    repeat {
+        if let current = find(identifier: "current_chat_name_label") {
+            chatOpened = stringAttr(current, kAXValueAttribute as String) == expectedRemark
+        }
+        if chatOpened { break }
+        Thread.sleep(forTimeInterval: 0.2)
+    } while Date() < chatDeadline
+    guard chatOpened else {
+        fputs("Exact main-search chat did not open\n", stderr)
+        exit(74)
+    }
+    return mainWindow() ?? window
+}
+
 // MARK: - 命令分发
 
 guard CommandLine.arguments.count >= 2 else {
@@ -502,9 +682,11 @@ guard CommandLine.arguments.count >= 2 else {
       save-open-profile-remark ACCOUNT REMARK    在已打开的资料页改备注
       main-search-and-greet REMARK GREETING      主搜索精确定位会话后发问候
       greet-current-chat REMARK GREETING         在当前会话发问候（须标题完全匹配）
+      main-search-and-send-image REMARK IMAGE    主搜索精确定位会话后发一张本地图片
+      send-image-current-chat REMARK IMAGE       在当前会话发一张本地图片（须标题完全匹配）
       remove-chat-draft-prefix TEXT              仅移除本次注入的草稿前缀
 
-    env WECHAT_AX_DRY_RUN=1  发问候前演练：输入并回读，随后撤掉草稿，不点发送。
+    env WECHAT_AX_DRY_RUN=1  发问候/图片前演练：输入或粘贴并回读，随后撤掉草稿，不点发送。
 
     """, stderr)
     exit(2)
@@ -775,53 +957,35 @@ case "main-search-and-greet":
     guard CommandLine.arguments.count >= 4 else { exit(2) }
     let expectedRemark = CommandLine.arguments[2]
     let greeting = CommandLine.arguments[3]
-    if let warning = frequencyWarning() {
-        print("RESULT=RATE_LIMIT WARNING=\(warning)")
-        exit(70)
-    }
-    guard let window = mainWindow(), searchTextArea(in: window) != nil else {
-        fputs("WeChat main search is not ready\n", stderr)
-        exit(71)
-    }
-    guard let field = enterSearch(expectedRemark),
-          stringAttr(field, kAXValueAttribute as String) == expectedRemark else {
-        fputs("Main-search readback mismatch\n", stderr)
-        exit(72)
-    }
-    if let warning = frequencyWarning() {
-        print("RESULT=RATE_LIMIT WARNING=\(warning)")
-        exit(70)
-    }
-    let exactResults = allDescendants(axApp).filter {
-        stringAttr($0, kAXRoleAttribute as String) == (kAXStaticTextRole as String) &&
-        stringAttr($0, kAXTitleAttribute as String) == expectedRemark &&
-        stringAttr($0, kAXIdentifierAttribute as String).hasPrefix("search_item_")
-    }
-    guard exactResults.count == 1 else {
-        print("RESULT=NOT_IN_MAIN_SEARCH MATCHES=\(exactResults.count)")
-        exit(0)
-    }
-    guard click(exactResults[0]) else {
-        fputs("Exact main-search result could not be clicked\n", stderr)
-        exit(73)
-    }
-    let chatDeadline = Date().addingTimeInterval(6.0)
-    var chatOpened = false
-    repeat {
-        if let current = find(identifier: "current_chat_name_label") {
-            chatOpened = stringAttr(current, kAXValueAttribute as String) == expectedRemark
-        }
-        if chatOpened { break }
-        Thread.sleep(forTimeInterval: 0.2)
-    } while Date() < chatDeadline
-    guard chatOpened else {
-        fputs("Exact main-search chat did not open\n", stderr)
-        exit(74)
-    }
-    let chatWindow = mainWindow() ?? window
+    let chatWindow = openChatByMainSearch(expectedRemark)
     finish(sendGreeting(in: chatWindow, expected: expectedRemark, greeting: greeting),
            sent: "GREETING_SENT",
            already: "GREETING_ALREADY_PRESENT")
+
+case "main-search-and-send-image":
+    guard CommandLine.arguments.count >= 4 else { exit(2) }
+    let expectedRemark = CommandLine.arguments[2]
+    let imagePath = CommandLine.arguments[3]
+    if case .failure(let error) = loadImage(imagePath) {
+        fputs("\(error.message)\n", stderr)
+        exit(error.code)
+    }
+    let chatWindow = openChatByMainSearch(expectedRemark)
+    finish(sendImage(in: chatWindow, expected: expectedRemark, imagePath: imagePath),
+           sent: "IMAGE_SENT",
+           already: "IMAGE_ALREADY_PRESENT")
+
+case "send-image-current-chat":
+    guard CommandLine.arguments.count >= 4 else { exit(2) }
+    let expectedRemark = CommandLine.arguments[2]
+    let imagePath = CommandLine.arguments[3]
+    guard let window = mainWindow() else {
+        fputs("Exact current chat not ready\n", stderr)
+        exit(117)
+    }
+    finish(sendImage(in: window, expected: expectedRemark, imagePath: imagePath),
+           sent: "IMAGE_SENT",
+           already: "IMAGE_ALREADY_PRESENT")
 
 case "greet-current-chat":
     guard CommandLine.arguments.count >= 4 else { exit(2) }
