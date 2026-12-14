@@ -177,11 +177,13 @@ node scripts/validate_batch.mjs examples/batch.sample.json
 | `save-open-profile-remark ACCOUNT REMARK` | 在已打开的资料页改备注 |
 | `main-search-and-greet REMARK GREETING` | 主搜索精确定位会话后发问候 |
 | `greet-current-chat REMARK GREETING` | 在当前会话发问候（须标题完全匹配） |
+| `main-search-and-send-image REMARK IMAGE` | 主搜索精确定位会话后发一张本地图片（绝对路径） |
+| `send-image-current-chat REMARK IMAGE` | 在当前会话发一张本地图片（须标题完全匹配） |
 | `remove-chat-draft-prefix TEXT` | 仅移除本次注入的草稿前缀 |
 
-不带参数运行会打印以上用法。环境变量 `WECHAT_AX_DRY_RUN=1` 让发问候走演练模式。
+不带参数运行会打印以上用法。环境变量 `WECHAT_AX_DRY_RUN=1` 让发问候和发图片走演练模式。
 
-退出码：`70` 命中限频，必须整批硬停；`71`–`74` 主搜索 / 会话定位失败；`80`–`82` 草稿清理失败；`91` 资料页账号不匹配；`123` 搜索聚焦、回读或结果识别失败，需保留为待核验。
+退出码：`70` 命中限频，必须整批硬停；`71`–`74` 主搜索 / 会话定位失败；`80`–`82` 草稿清理失败；`91` 资料页账号不匹配；`122` 发送结果未确认，不要自动重发；`130`–`135` 图片文件或粘贴校验失败（见 runbook §8.1）；`123` 搜索聚焦、回读或结果识别失败，需保留为待核验。
 
 ## 安全与隐私
 

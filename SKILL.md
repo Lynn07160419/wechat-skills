@@ -10,7 +10,7 @@ description: 在 macOS 上从 XLSX、CSV 等名单安全核对并批量处理微
 ## 授权边界
 
 - 区分只读核对与外部操作。用户只要求“核对”时，不改备注、不发好友申请、不发消息。
-- 发送好友申请、改备注或发问候，都必须在用户对当前任务明确授权的操作类型与范围内执行；已有的批次授权无需逐人重复询问。不要沿用上一次任务的授权。
+- 发送好友申请、改备注、发问候或发图片，都必须在用户对当前任务明确授权的操作类型与范围内执行；已有的批次授权无需逐人重复询问。不要沿用上一次任务的授权。
 - 只处理用户指定的名单与用途。不要把名单扩展到网络搜索到的其他人，也不要把此技能用于未经同意的推广或骚扰。
 - 微信出现“操作太频繁”“请稍后再试”等限制时，立即停止整个批次。不要重试、加速、切换账号或尝试规避限制。
 
@@ -31,6 +31,7 @@ description: 在 macOS 上从 XLSX、CSV 等名单安全核对并批量处理微
 - **已有好友**：仅在用户授权后执行“核对身份 → 改备注 → 检查是否已问候 → 发送问候”。
 - **仅补备注**：已授权改备注且身份已核实时，使用 `save-open-profile-remark`；不要为了修改备注而调用包含问候的组合命令。
 - **通过后问候**：只处理已接受且能以预期备注精确定位的联系人；已出现同文问候或状态已记为 `greeting_sent` 时跳过。
+- **发送图片**：用户授权发送具体图片时，用 `main-search-and-send-image` 或 `send-image-current-chat`，传本地绝对路径。图片无法同文去重，状态已记为 `image_sent` 时跳过；细节见 runbook §8.1。
 - **恢复任务**：读取原状态文件，并在继续前重新核验当前微信状态。不要只依据旧状态推断成功。
 
 ## 执行不变量
@@ -55,15 +56,16 @@ description: 在 macOS 上从 XLSX、CSV 等名单安全核对并批量处理微
 - `not_attempted` / `request_sent` / `already_pending` / `unresolved` / `unconfirmed`
 - `remark_unchanged` / `remark_updated`
 - `greeting_not_sent` / `greeting_sent` / `greeting_already_present`
+- `image_not_sent` / `image_sent`
 
 进行中每分钟至少汇报一次，短批次可每人汇报。最终给出总数、成功项、未完成项、无法判断项以及是否触发限频；不要在最终答复中暴露完整手机号或微信号。
 
 ## 工具
 
 - `scripts/wechat_ax_action.swift` 是 macOS 微信 Accessibility 辅助程序。先编译到本次任务的临时目录，再运行；不要把二进制写进技能目录。不带参数运行会打印全部命令用法。
-- 命令集合（生产用）：`check-friend` 只读审计、`search` 只读检索、`process-one` 提交好友申请、`process-existing-friend` 已有好友改备注并问候、`main-search-and-greet` 精确定位会话后问候、`greet-current-chat` 在当前会话问候、`save-open-profile-remark` 在已打开资料页改备注、`click-title` 点击界面元素、`remove-chat-draft-prefix` 只移除本次注入的草稿前缀。
-- 所有发消息入口共用同一段实现：收件人必须完全匹配 → 同文问候去重 → 草稿非空即停 → 聚焦回读 → 限频检查 → 发送 → 发送后复核。不要在调用方重复实现发送逻辑。
+- 命令集合（生产用）：`check-friend` 只读审计、`search` 只读检索、`process-one` 提交好友申请、`process-existing-friend` 已有好友改备注并问候、`main-search-and-greet` 精确定位会话后问候、`greet-current-chat` 在当前会话问候、`main-search-and-send-image` / `send-image-current-chat` 发一张本地图片、`save-open-profile-remark` 在已打开资料页改备注、`click-title` 点击界面元素、`remove-chat-draft-prefix` 只移除本次注入的草稿前缀。
+- 所有发消息入口共用同一段实现：收件人必须完全匹配 → 同文问候去重（仅文字）→ 草稿非空即停 → 聚焦回读 → 限频检查 → 发送 → 发送后复核。发图片时回读的是「聊天框恰好一个附件」，复核的是「聊天框清空且最新气泡为图片」。不要在调用方重复实现发送逻辑。
 - 辅助程序只读界面树、按元素相对位置点击，**不使用截图**：窗口移动、缩放、无法截屏都不影响；窗口被最小化或全部关闭时会自动还原或重新打开。
-- 首次验证或改动辅助程序后，用 `WECHAT_AX_DRY_RUN=1` 演练：只输入并回读，随后撤掉草稿，不点发送。
+- 首次验证或改动辅助程序后，用 `WECHAT_AX_DRY_RUN=1` 演练：只输入或粘贴图片并回读，随后撤掉草稿，不点发送。
 - `scripts/validate_batch.mjs` 检查标准化名单的必填字段、重复行、重复标识和备注模板一致性。
 - 辅助程序依赖当前微信版本的 Accessibility 标签。若标签失效，先用只读命令检查界面树并最小修补；不得用猜测坐标继续执行外部操作。

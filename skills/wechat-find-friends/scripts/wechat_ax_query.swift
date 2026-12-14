@@ -22,6 +22,17 @@ func mainWindowPaths(_ rows: [UIRow]) -> [String] {
         return hasChat || (hasSearch && !isHistory) ? path : nil
     }
 }
+// WeChat 4.2+ shows main-search results in a separate popup window (search_list, no chat input).
+// Treat the chat window as the main window and accept exactly one such popup as its result list.
+func resolvedMainWindowPaths(_ rows: [UIRow]) -> [String] {
+    let all = mainWindowPaths(rows)
+    let chat = all.filter { path in rows.contains { inside(text($0,"path"),path) && text($0,"AXIdentifier") == "chat_input_field" } }
+    return all.count > 1 && chat.count == 1 ? chat : all
+}
+func searchPopupPaths(_ rows: [UIRow], main: String) -> [String] {
+    mainWindowPaths(rows).filter { path in path != main && !rows.contains { row in
+        inside(text(row,"path"),path) && text(row,"AXIdentifier") == "chat_input_field" } }
+}
 func rateLimited(_ rows: [UIRow]) -> Bool {
     let excluded = rows.filter {
         ["chat_message_list", "search_list", "chat_input_field"].contains(text($0,"AXIdentifier"))
@@ -36,9 +47,10 @@ func rateLimited(_ rows: [UIRow]) -> Bool {
 func inspectSearch(_ rows: [UIRow]) -> UIRow {
     func unavailable(_ reason: String) -> UIRow { ["result":"search_error", "reason":reason] }
     if rateLimited(rows) { return ["result":"rate_limit"] }
-    let windows = mainWindowPaths(rows)
+    let windows = resolvedMainWindowPaths(rows)
     guard windows.count == 1 else { return unavailable("main_window_not_unique") }
-    let lists = rows.filter { text($0,"AXIdentifier") == "search_list" && inside(text($0,"path"),windows[0]) }
+    let scopes = [windows[0]] + searchPopupPaths(rows, main: windows[0])
+    let lists = rows.filter { row in text(row,"AXIdentifier") == "search_list" && scopes.contains { inside(text(row,"path"),$0) } }
     guard lists.count == 1 else { return unavailable("results_unavailable") }
     let content = rows.filter { inside(text($0,"path"),text(lists[0],"path")) }
     let rawItems = content.filter { text($0,"AXIdentifier").hasPrefix("search_item_") }
@@ -161,7 +173,7 @@ func snapshotRows() -> [UIRow] {
             let v = str(e,n)
             if !v.isEmpty { row[n] = v }
         }
-        if let p=pos(e), let s=size(e) { row["frame"]=[p.x,p.y,s.width,s.height] }
+        if let p=pos(e), let s=size(e) { row["frame"]=[Double(p.x),Double(p.y),Double(s.width),Double(s.height)] }
         var a: CFArray?
         AXUIElementCopyActionNames(e,&a)
         if let a=a as? [String], !a.isEmpty { row["actions"] = a }
@@ -197,7 +209,7 @@ if ["search", "check-friend", "search-member", "search-history"].contains(cmd) {
         }
     }
     let histories=items.filter {str($0.1,"AXRole")=="AXWindow" && str($0.1,"AXTitle")=="搜索聊天记录"}
-    let mainPaths=Set(mainWindowPaths(snapshotRows()))
+    let mainPaths=Set(resolvedMainWindowPaths(snapshotRows()))
     let mains=items.filter {mainPaths.contains($0.0)}
     let windows=cmd == "search-history" ? histories : mains
     guard windows.count == 1 else { fputs("Expected one target search window\n",stderr);exit(4) }
